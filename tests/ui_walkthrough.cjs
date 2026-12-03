@@ -35,7 +35,7 @@ const req = (host, uri, ip, extra = {}) => ({ method: 'GET', host, hostname: hos
   await page.locator('details.setup-risk summary').click();
   await shot('Option to block right away', 'click "Block right away instead"', { name: 'block-now-option' });
   await page.locator('#setup-form button[type="submit"]').click(); await page.locator('.inline-notice, #notice:not([hidden])').first().waitFor();
-  await shot('Learning started', 'keep 7 days, click "Start learning (recommended)"', { name: 'learning-started', full: true });
+  await shot('Learning started', 'keep 7 days, click "Start learning"', { name: 'learning-started', full: true });
 
   for (const [host, k] of [['shop.example', 3], ['blog.example', 2], ['api.example', 1]]) for (let i = 0; i < k; i++) for (const [uri, ip] of attacks) await page.request.post(inspect, { data: req(host, uri, ip) });
   const patchReq = req('api.example', '/api/items/8f3k2m9q1x7d4b6p', '192.0.2.10', { method: 'PATCH', route_id: '', body: Buffer.from('{"done":true}').toString('base64'), header: { 'User-Agent': ['Mozilla/5.0'], 'Content-Type': ['application/json'], Cookie: ['session=x'] } });
