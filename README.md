@@ -30,12 +30,12 @@ The plugin uses Zoraxy's dynamic capture sniffer with two small additions that a
 - a sniffer can deny a request, logged with a short reason – [tobychui/zoraxy#1353](https://github.com/tobychui/zoraxy/pull/1353)
 - a sniffer can ask for a bounded body prefix in its introspect (`dynamic_capture_sniff_body_kb`) – proposed in [discussion #1350](https://github.com/tobychui/zoraxy/discussions/1350)
 
-Until both are merged, build Zoraxy from the branch [`pr/sniff-body`](https://github.com/BerziOnline/zoraxy/tree/pr/sniff-body). Without the body prefix the plugin inspects headers only and says so on its overview.
+Until both are merged, run Zoraxy from a build that has them: the branch [`pr/sniff-body`](https://github.com/BerziOnline/zoraxy/tree/pr/sniff-body), or the cchip201 fork release `v3.3.5-cmc3` (the same hook on top of Zoraxy 3.3.5, with a read deadline and a size cap on the body prefix, a cap on sniff calls in flight, a sniff client bound to the request context, and the deny (286) off unless Zoraxy starts with `-plugin_deny`). Without the body prefix the plugin inspects headers only and says so on its overview.
 
 ## Install
 
-1. Download `zoraxy-waf-plugin` from the releases page (or build it, see below).
-2. Put it into `<zoraxy>/plugins/zoraxy-waf/zoraxy-waf-plugin` and make it executable.
+1. Download `zoraxy-waf_linux_amd64` from the releases page (or build it, see below).
+2. Put it into `<zoraxy>/plugins/zoraxy-waf/zoraxy-waf` (Zoraxy finds a plugin by the folder name: the file must be named like its folder) and make it executable.
 3. Enable **Zoraxy WAF** in Plugin Manager and open it from the sidebar.
 4. Activate on the overview: *Report only* (recommended for a public proxy) or *Start learning*. Resolve open findings on the *Learning* tab (allow a method, add an exception, or mark it as an attack); switch a host to block yourself when it shows as ready. To start in report only without the dialog, write `<plugin dir>/data/config.json` (mode 0600) as `{"mode":"report","learning":{"days":7,"activated_at":"2026-12-02T00:00:00Z"}}` before the first start.
 
@@ -50,7 +50,7 @@ Everything is configured in the plugin UI (authenticated Zoraxy session, CSRF-ch
 
 ## Build
 
-    go build -tags no_fs_access -o zoraxy-waf-plugin .
+    CGO_ENABLED=0 go build -tags no_fs_access -trimpath -ldflags "-s -w" -o zoraxy-waf .
 
 `no_fs_access` is required: it keeps Coraza from spooling request bodies to disk; the plugin refuses to start without it.
 
