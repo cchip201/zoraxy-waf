@@ -62,6 +62,7 @@ type snapshot struct {
 	cfg     config.Config
 	engine  engine.Engine
 	sem     chan struct{} // inspection slots, sized cfg.MaxConcurrent
+	waiting atomic.Int64  // requests queued for a slot (see admit)
 	refs    int
 	retired bool
 }
@@ -429,16 +430,25 @@ func (s *Service) inspect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST required", 405)
 		return
 	}
-	p, ok := s.decodePayload(w, r)
-	if !ok {
-		return
-	}
+	arrived := time.Now()
 	snap := s.acquire()
 	if snap == nil {
 		http.Error(w, "Service stopped", 503)
 		return
 	}
 	defer s.release(snap)
+	// The slot comes first: the payload is read and decoded only by a request
+	// that holds one (see admit).
+	slot, err := s.admit(r.Context(), snap, arrived)
+	if err != nil {
+		http.Error(w, "Inspection capacity exhausted", 503)
+		return
+	}
+	defer slot()
+	p, ok := s.decodePayload(w, r)
+	if !ok {
+		return
+	}
 	effective := snap.cfg.Effective(p.Host, p.RouteID)
 	if effective.Mode == config.ModeOff {
 		s.mu.Lock()
@@ -447,7 +457,7 @@ func (s *Service) inspect(w http.ResponseWriter, r *http.Request) {
 		JSON(w, wire.InspectResult{Action: "allow"})
 		return
 	}
-	result, err := s.evaluate(r.Context(), snap, effective, p)
+	result, err := s.evaluate(r.Context(), snap, effective, p, arrived)
 	if err == errSaturated {
 		http.Error(w, "Inspection capacity exhausted", 503)
 		return
@@ -468,16 +478,28 @@ func (s *Service) sniff(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST required", 405)
 		return
 	}
-	p, ok := s.decodePayload(w, r)
-	if !ok {
-		return
-	}
+	arrived := time.Now()
 	snap := s.acquire()
 	if snap == nil {
 		s.sniffFailure(w, false)
 		return
 	}
 	defer s.release(snap)
+	// The slot comes first: the payload is read and decoded only by a request
+	// that holds one (see admit). Which host the request is for is not known
+	// until then, so a request turned away here follows the global failure
+	// policy; it never blocks unless the global mode is block with fail-closed.
+	slot, err := s.admit(r.Context(), snap, arrived)
+	if err != nil {
+		g := snap.cfg.Effective("", "")
+		s.sniffFailure(w, g.FailClosed && g.Mode == config.ModeBlock)
+		return
+	}
+	defer slot()
+	p, ok := s.decodePayload(w, r)
+	if !ok {
+		return
+	}
 	effective := snap.cfg.Effective(p.Host, p.RouteID)
 	if effective.Mode == config.ModeOff {
 		s.mu.Lock()
@@ -494,7 +516,7 @@ func (s *Service) sniff(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(wire.SniffDeny)
 		return
 	}
-	result, err := s.evaluate(r.Context(), snap, effective, p)
+	result, err := s.evaluate(r.Context(), snap, effective, p, arrived)
 	if err != nil {
 		// Fail closed only applies to enforcing hosts: report and learning
 		// never block a request, not even when inspection fails.
@@ -630,23 +652,61 @@ func (s *Service) decodePayload(w http.ResponseWriter, r *http.Request) (wire.In
 
 var errSaturated = errors.New("inspection capacity exhausted")
 
-// evaluate runs the engine for one request and records stats, history and
-// events. It returns the decision, or an error when the engine failed or the
-// service is saturated; the caller maps that to its transport.
-func (s *Service) evaluate(ctx context.Context, snap *snapshot, effective config.Effective, p wire.InspectPayload) (wire.InspectResult, error) {
-	// Capacity: wait briefly for a free inspection slot instead of giving up at
-	// once. A burst (parallel uploads from one app) then costs a few milliseconds
-	// of latency rather than requests that pass uninspected or are rejected.
-	waitCtx, cancelWait := context.WithTimeout(ctx, time.Duration(effective.BodyTimeoutMS)*time.Millisecond)
-	defer cancelWait()
-	sem := snap.sem
+// queueFactor sets how many requests may wait for an inspection slot, as a
+// multiple of the slots: MaxConcurrent running plus queueFactor*MaxConcurrent
+// waiting (16 slots: up to 128 waiting). A waiting request costs a goroutine and
+// an unread connection, so the bound is generous; beyond it a request is turned
+// away at once instead of piling up.
+const queueFactor = 8
+
+func (s *Service) countSaturated() {
+	s.mu.Lock()
+	s.stats.Saturated++
+	s.mu.Unlock()
+}
+
+// admit takes an inspection slot before the request body is read.
+//
+// A request that has to wait holds a goroutine and an unread HTTP body, not a
+// decoded payload (up to 2 MiB of JSON plus the body copy, several times that
+// before the collector runs). The queue is bounded: a request that finds
+// queueFactor*MaxConcurrent others already waiting is turned away at once, and
+// one that waits is turned away when the plugin-wide body timeout, counted from
+// its arrival, runs out. The returned func gives the slot back.
+func (s *Service) admit(ctx context.Context, snap *snapshot, arrived time.Time) (func(), error) {
+	release := func() { <-snap.sem }
 	select {
-	case sem <- struct{}{}:
-		defer func() { <-sem }()
+	case snap.sem <- struct{}{}:
+		return release, nil
+	default:
+	}
+	if snap.waiting.Add(1) > int64(queueFactor*cap(snap.sem)) {
+		snap.waiting.Add(-1)
+		s.countSaturated()
+		return nil, errSaturated
+	}
+	defer snap.waiting.Add(-1)
+	waitCtx, cancel := context.WithDeadline(ctx, arrived.Add(time.Duration(snap.cfg.BodyTimeoutMS)*time.Millisecond))
+	defer cancel()
+	select {
+	case snap.sem <- struct{}{}:
+		return release, nil
 	case <-waitCtx.Done():
-		s.mu.Lock()
-		s.stats.Saturated++
-		s.mu.Unlock()
+		s.countSaturated()
+		return nil, errSaturated
+	}
+}
+
+// evaluate runs the engine for one request and records stats, history and
+// events; the caller holds an inspection slot (admit). It returns the
+// decision, or an error when the engine failed or the time budget was spent
+// waiting; the caller maps that to its transport. The host's body timeout is
+// one budget counted from arrived, covering the wait for a slot, the decode and
+// the engine, so a request is never held longer than that timeout.
+func (s *Service) evaluate(ctx context.Context, snap *snapshot, effective config.Effective, p wire.InspectPayload, arrived time.Time) (wire.InspectResult, error) {
+	deadline := arrived.Add(time.Duration(effective.BodyTimeoutMS) * time.Millisecond)
+	if !time.Now().Before(deadline) {
+		s.countSaturated()
 		return wire.InspectResult{}, errSaturated
 	}
 	start := time.Now()
@@ -671,7 +731,7 @@ func (s *Service) evaluate(ctx context.Context, snap *snapshot, effective config
 			}
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, time.Duration(effective.BodyTimeoutMS)*time.Millisecond)
+	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	d, err := snap.engine.Inspect(ctx, req, opts)
 	if err == nil {

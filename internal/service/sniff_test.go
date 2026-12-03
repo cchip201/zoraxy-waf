@@ -200,7 +200,8 @@ func TestDeclaresBody(t *testing.T) {
 func TestSniffBurstBeyondCapacityIsQueuedNotSkipped(t *testing.T) {
 	s := newSvc(t, Options{})
 	setMode(t, s, config.ModeBlock, func(c *config.Config) { c.MaxConcurrent = 2 })
-	const n = 24
+	// 2 running + queueFactor*2 waiting is the most the service holds at once.
+	const n = 2 + queueFactor*2
 	codes := make(chan int, n)
 	for i := 0; i < n; i++ {
 		go func() {

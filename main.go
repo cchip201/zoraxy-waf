@@ -106,6 +106,7 @@ func run(args []string, out io.Writer) error {
 	if _, err := branding.Install(filepath.Dir(exe)); err != nil {
 		fmt.Fprintln(out, "icon.png not written:", err)
 	}
+	memNote := service.ApplyMemoryLimit()
 	s, err := service.New(service.Options{DataDir: dir})
 	if err != nil {
 		return fmt.Errorf("start WAF: %w", err)
@@ -127,7 +128,7 @@ func run(args []string, out io.Writer) error {
 		defer c()
 		server.Shutdown(shutdown)
 	}()
-	fmt.Fprintln(out, "Zoraxy WAF ready on loopback; configure through the Zoraxy plugin UI")
+	fmt.Fprintln(out, "Zoraxy WAF ready on loopback; configure through the Zoraxy plugin UI;", memNote)
 	err = server.ListenAndServe()
 	cancel()
 	<-done
