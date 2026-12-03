@@ -319,3 +319,38 @@ func TestSpeedSavedThroughAdminAndReportedInState(t *testing.T) {
 		}
 	}
 }
+
+// Report only can be chosen in the activation dialog (it used to offer only
+// learning, which graduated hosts to block by itself, or block right away).
+func TestFreshInstallCanBeActivatedAsReportOnly(t *testing.T) {
+	s, h := freshSetup(t)
+	if w := call(h, "POST", "/ui/api/activate", `{"mode":"report"}`, "trusted", "trusted"); w.Code != 200 {
+		t.Fatalf("activate report = %d %s", w.Code, w.Body)
+	}
+	if c := s.Current(); c.Mode != config.ModeReport || c.SetupRequired() || c.Learning.ActivatedAt.IsZero() {
+		t.Fatalf("activation not applied: mode %q setup %v", c.Mode, c.SetupRequired())
+	}
+	if w := call(h, "POST", "/ui/api/activate", `{"mode":"report"}`, "trusted", "trusted"); w.Code != 409 {
+		t.Fatalf("second activation = %d", w.Code)
+	}
+}
+
+// The page must not promise what the plugin no longer does: no host is
+// switched to block by learning.
+func TestUITextPromisesNoAutomaticBlocking(t *testing.T) {
+	for _, name := range []string{"web/index.html", "web/app.js"} {
+		b, err := web.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, bad := range []string{"then blocks on its own", "starts blocking on its own", "blocks at the next check", "then block on its own", "Learn, then block", "each host then blocks on its own"} {
+			if strings.Contains(string(b), bad) {
+				t.Errorf("%s still says %q", name, bad)
+			}
+		}
+	}
+	idx, _ := web.ReadFile("web/index.html")
+	if !strings.Contains(string(idx), `id="setup-report"`) {
+		t.Error("the activation dialog has no report-only button")
+	}
+}

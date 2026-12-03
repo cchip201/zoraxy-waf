@@ -135,7 +135,7 @@ function renderOverview(sum) {
  if (state === 'bad') parts.push(sum.health.Engine.detail);
  const mix = [[L.blocking, 'blocking'], [L.learning, 'learning'], [L.report, 'report only'], [L.off, 'off']].filter(x => x[0]);
  if (mix.length > 1) parts.push(mix.map(([k, t]) => `${k} ${t}`).join(' · '));
- if (L.next_host) parts.push(`${L.next_host} can block from ${when(L.next_at)} (in ${left(Date.parse(L.next_at) - Date.now())})${L.next_open ? ', once its open findings are resolved' : ''}`);
+ if (L.next_host) parts.push(`${L.next_host} is ready to block from ${when(L.next_at)} (in ${left(Date.parse(L.next_at) - Date.now())})${L.next_open ? ', once its open findings are resolved' : ''}; you switch it`);
  const act = $('hero-action'); act.hidden = !L.open;
  if (!act.hidden) act.textContent = `Review ${L.open} open finding${L.open === 1 ? '' : 's'}`;
  $('hero-sub').textContent = parts.join(' · ');
@@ -246,7 +246,7 @@ async function copyText(text) {
 }
 $('settings-form').addEventListener('input',()=>dirty=true);$('engine').addEventListener('change',()=>setCapabilities(val('engine')));
 const MODE_IMPACT = {off: 'Hosts with the default mode are not inspected and nothing is recorded.',
- learn: 'Each host learns for the learning period, then blocks on its own once its open findings are resolved. New hosts learn first, too.',
+ learn: 'Each host learns for the learning period and records attacks; it never blocks on its own. When a host shows as ready, switch it to block yourself. New hosts learn first, too.',
  report: 'Hosts with the default mode record attacks but never block.',
  block: 'Hosts with the default mode block attacks right away (403), new hosts too, without learning.'};
 let lastSummary = null;
@@ -316,7 +316,7 @@ function renderFailureLabel() { $('failure-hosts-label').textContent = val('fail
 $('fail-closed').addEventListener('change', renderFailureLabel);
 onForm('failure-form',()=>save(c=>{c.fail_closed=val('fail-closed')==='closed';c.invert_failure_hosts=val('failure-hosts').split(/\r?\n/).map(x=>x.trim()).filter(Boolean);}));
 // ---- host editor ----
-const HOST_IMPACT = {inherit: () => `Follows the default mode (${MODE_LABEL[config.mode] || config.mode}).`, off: h => `Requests to ${h} are not inspected.`, learn: h => `${h} learns first and blocks on its own once its open findings are resolved.`, report: h => `${h} records attacks but never blocks.`, block: h => `${h} blocks attacks right away, including mistakes of the rules.`};
+const HOST_IMPACT = {inherit: () => `Follows the default mode (${MODE_LABEL[config.mode] || config.mode}).`, off: h => `Requests to ${h} are not inspected.`, learn: h => `${h} learns and records attacks. It never blocks on its own; switch it to block when it shows as ready.`, report: h => `${h} records attacks but never blocks.`, block: h => `${h} blocks attacks right away, including mistakes of the rules.`};
 function renderHostImpact() { const h = val('host-key').trim() || 'This host'; $('host-impact').textContent = (HOST_IMPACT[val('host-mode')] || (() => ''))(h); }
 $('host-mode').addEventListener('change', renderHostImpact); $('host-key').addEventListener('input', renderHostImpact);
 function closeHostEditor() { $('host-editor').hidden = true; $('host-add').hidden = false; $('host-key').readOnly = false; placeHostEditor(); }
@@ -445,11 +445,12 @@ async function activate(mode) {
  if (mode === 'block' && !await ask('Block every request the rules flag from now on, without learning? Mistakes of the rules then block real users.', 'Block now', true)) return;
  await api('api/activate', {method: 'POST', body: JSON.stringify({mode, days, accept_risk: mode === 'block' && $('setup-risk').checked})});
  await load();
- notice(mode === 'learn' ? `Learning started: each host learns ${days} days from its first request.` : 'Blocking is on for every host.');
+ notice(mode === 'learn' ? `Learning started: each host learns ${days} days from its first request. Nothing is blocked.` : mode === 'report' ? 'Report only is on: attacks are recorded, nothing is blocked.' : 'Blocking is on for every host.');
 }
 onForm('setup-form', () => activate('learn'));
 $('setup-risk').addEventListener('change', () => { $('setup-block').disabled = !$('setup-risk').checked; });
 $('setup-block').addEventListener('click', () => activate('block').catch(e => notice(e.message, true)));
+$('setup-report').addEventListener('click', () => activate('report').catch(e => notice(e.message, true)));
 async function refreshHosts() { [hostsData, profileCatalogue] = await Promise.all([api('api/hosts'), api('api/profiles')]); fillProfileSelect(); }
 const same = (a, b) => a.length === b.length && a.every(x => b.includes(x));
 function methodsLabel(m) { if (!m || !m.length) return 'Website'; if (hostsData && same(m, hostsData.app_methods)) return 'App / API'; return 'Website + ' + m.join(', '); }
@@ -482,7 +483,7 @@ function placeHostEditor() {
 }
 function el(tag, text, cls) { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; }
 function stack(...lines) { const d = document.createElement('div'); for (const l of lines) if (l) d.append(l instanceof Node ? l : el('div', l)); return d; }
-const MODE_LABEL = {off: 'Off', learn: 'Learn, then block', report: 'Report only', block: 'Block'};
+const MODE_LABEL = {off: 'Off', learn: 'Learn (never blocks on its own)', report: 'Report only', block: 'Block'};
 const muted = t => el('div', t, 'muted');
 const when = iso => new Date(iso).toLocaleString([], {weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'});
 function left(ms) {
@@ -505,9 +506,9 @@ function updateLearnBar(wrap) {
  bar.firstChild.style.width = (p * 100).toFixed(2) + '%'; bar.setAttribute('aria-valuenow', String(pct));
  const open = +bar.dataset.open, cond = open ? ` if the ${open} open finding${open === 1 ? ' is' : 's are'} resolved` : '';
  let t;
- if (bar.classList.contains('learning')) t = now < u ? `blocks ${when(bar.dataset.until)} · in ${left(u - now)}${cond}` : `period over, blocks at the next check${cond}`;
- else if (bar.classList.contains('held')) t = `period over since ${when(bar.dataset.until)} · blocks once the ${open} open finding${open === 1 ? ' is' : 's are'} resolved`;
- else t = 'blocks at the next check (within a minute)';
+ if (bar.classList.contains('learning')) t = now < u ? `ready ${when(bar.dataset.until)} · in ${left(u - now)}${cond}` : `period over, ready to block when you decide${cond}`;
+ else if (bar.classList.contains('held')) t = `period over since ${when(bar.dataset.until)} · ready once the ${open} open finding${open === 1 ? ' is' : 's are'} resolved`;
+ else t = 'ready: switch this host to block when you decide (nothing does it automatically)';
  label.textContent = t; bar.setAttribute('aria-valuetext', `${pct}% of the learning period · ${t}`);
 }
 setInterval(() => document.querySelectorAll('.learn-wrap').forEach(updateLearnBar), 5000);
@@ -551,11 +552,12 @@ function renderHosts() {
   const acts = [];
   if (r.open) acts.push(button(`Review ${r.open} finding${r.open === 1 ? '' : 's'}`, () => openFindings(r.host, true), false, 'primary'));
   acts.push(button('Edit', () => fillHostForm(r.host, r.override)));
+  if (r.learning && r.learning.state === 'ready') acts.push(button('Switch to block', () => setHostMode(r.host, 'block', `Switch ${r.host} to block? Its learning period found no open finding. Nothing switches a host on its own.`), false, 'primary'));
   const restartable = r.protected && !r.disabled && r.mode !== 'off' && (!r.learning || r.learning.state !== 'waiting');
   const rare = [
    r.findings.length && !r.open ? button(`Findings (${r.findings.length})`, () => openFindings(r.host, false)) : null,
    r.learning ? button('Block now', () => setHostMode(r.host, 'block', `Block attacks on ${r.host} now, before its learning period is over?` + (r.open ? ` Its ${r.open} open finding${r.open === 1 ? '' : 's'} may then block real users.` : '')), false, 'basic red') : null,
-   restartable ? button(!r.learning && r.mode === 'report' ? 'Start learning' : 'Restart learning', async () => { if (!await ask(`Let ${r.host} learn for ${config.learning.days} days from its next request, then block on its own?` + (r.findings.length ? ` Its ${r.findings.length} finding${r.findings.length === 1 ? ' is' : 's are'} cleared.` : ''))) return; await api('api/hosts/restart', {method: 'POST', body: JSON.stringify({host: r.host})}); await refreshConfig(); await refreshHosts(); renderPolicies(); await refreshChanges(); notice(`${r.host} learns again from its next request.`); }) : null,
+   restartable ? button(!r.learning && r.mode === 'report' ? 'Start learning' : 'Restart learning', async () => { if (!await ask(`Let ${r.host} learn for ${config.learning.days} days from its next request? It records attacks and never blocks on its own.` + (r.findings.length ? ` Its ${r.findings.length} finding${r.findings.length === 1 ? ' is' : 's are'} cleared.` : ''))) return; await api('api/hosts/restart', {method: 'POST', body: JSON.stringify({host: r.host})}); await refreshConfig(); await refreshHosts(); renderPolicies(); await refreshChanges(); notice(`${r.host} learns again from its next request.`); }) : null,
    r.override ? button('Remove own settings', async () => { if (!await ask(`Remove the settings for ${r.host}? It then follows the default mode with website methods.`)) return; await save(c => { delete c.hosts[r.host]; }, `${r.host} follows the default settings again.`); if (val('host-key') === r.host) closeHostEditor(); }, false, 'basic red') : null];
   const m = more(...rare); if (m) acts.push(m);
   return [r.host, zoraxyCell(r), stack(MODE_LABEL[r.mode] || r.mode, r.inherited ? muted('default mode') : muted('set for this host')), methodsCell(r.methods), appliedProfilesCell(r), learnText(r), actions(...acts)];
@@ -567,7 +569,7 @@ const STATUS = {open: 'Open: sent with a login', scanner: 'No login: does not ho
 function renderLearning() {
  if (!hostsData || !config) return;
  const L = hostsData.learning;
- $('learn-intro').textContent = config.mode === 'learn' || L.learning ? `${L.learning} host${L.learning === 1 ? '' : 's'} learning${L.held ? ` (${L.held} past the period, held by open findings)` : ''} · ${L.blocking} host${L.blocking === 1 ? '' : 's'} blocking.` : 'No host is learning. Set the default mode to Learn, then block (Settings) or restart learning on a host (Hosts).';
+ $('learn-intro').textContent = config.mode === 'learn' || L.learning ? `${L.learning} host${L.learning === 1 ? '' : 's'} learning${L.held ? ` (${L.held} past the period, held by open findings)` : ''} · ${L.blocking} host${L.blocking === 1 ? '' : 's'} blocking.` : 'No host is learning. Set the default mode to Learn (Settings) or restart learning on a host (Hosts).';
  renderProfileSuggestions();
  const sug = $('learn-suggest'); sug.replaceChildren();
  for (const r of hostsData.hosts) for (const sg of r.suggest_methods) {
@@ -610,7 +612,7 @@ function renderLearning() {
 $('findings-all').addEventListener('change', renderLearning);
 for (const [t, render] of [['learning', renderLearning], ['hosts', renderHosts]]) document.querySelector(`[data-tab="${t}"]`).addEventListener('click', () => { if (t === 'learning') findingsHost = ''; refreshHosts().then(render).catch(e => notice(e.message, true)); });
 $('hero-action').addEventListener('click', () => { findingsHost = ''; $('findings-all').checked = false; tab('learning'); refreshHosts().then(() => { renderHosts(); renderLearning(); }).catch(e => notice(e.message, true)); });
-$('setup-days').addEventListener('input', () => { const d = num('setup-days'); $('setup-text').textContent = `Each host learns ${d >= 1 ? d : 7} day${d === 1 ? '' : 's'} from its first request and blocks nothing. Then it starts blocking on its own, once its open findings are resolved.`; });
+$('setup-days').addEventListener('input', () => { const d = num('setup-days'); $('setup-text').textContent = `Each host learns ${d >= 1 ? d : 7} day${d === 1 ? '' : 's'} from its first request and blocks nothing. Nothing switches it to block by itself: when it shows as ready, you decide.`; });
 
 // ---- service profile review (no policy changes until explicit Apply) ----
 let profileCatalogue = [], profileReviews = new Map(), profileMessages = new Map();

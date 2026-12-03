@@ -84,6 +84,20 @@ func learningService(t *testing.T, days int) (*Service, *clock) {
 	return s, ck
 }
 
+// readyHosts lists the hosts whose learning period is over with nothing open:
+// what LearningTick used to switch to block on its own. Nothing switches them
+// any more (backlog 2489.20); they only show as ready.
+func readyHosts(s *Service) []string {
+	var out []string
+	rows, _ := s.HostStatuses(0)
+	for _, r := range rows {
+		if r.Learning != nil && r.Learning.State == "ready" && config.ValidKey(r.Host) && r.Host != "/" {
+			out = append(out, r.Host)
+		}
+	}
+	return out
+}
+
 func find(s *Service, host string) (HostStatus, bool) {
 	rows, _ := s.HostStatuses(0)
 	for _, r := range rows {
@@ -103,7 +117,7 @@ func status(t *testing.T, s *Service, host string) HostStatus {
 	return r
 }
 
-func TestLearningHostBlocksAfterPeriodWithoutOpenFindings(t *testing.T) {
+func TestLearningHostIsReadyAfterPeriodWithoutOpenFindingsAndStaysInLearn(t *testing.T) {
 	s, ck := learningService(t, 7)
 	if _, ok := find(s, "shop.example"); ok {
 		t.Fatal("a host without request, route or override must not be listed")
@@ -124,29 +138,40 @@ func TestLearningHostBlocksAfterPeriodWithoutOpenFindings(t *testing.T) {
 		t.Fatalf("attack without login must be a scanner finding: %+v", st.Findings)
 	}
 	ck.Add(6 * 24 * time.Hour)
-	if done := s.LearningTick(); len(done) != 0 {
-		t.Fatalf("switched before the period ended: %v", done)
+	if done := readyHosts(s); len(done) != 0 {
+		t.Fatalf("ready before the period ended: %v", done)
 	}
 	ck.Add(24*time.Hour + time.Minute)
-	done := s.LearningTick()
+	done := readyHosts(s)
 	if len(done) != 1 || done[0] != "shop.example" {
-		t.Fatalf("host must switch to block after 7 days: %v", done)
+		t.Fatalf("host must show as ready after 7 days: %v", done)
 	}
+	s.maintenanceOnce()
 	c := s.Current()
-	if c.Hosts["shop.example"].Mode != config.ModeBlock || c.Mode != config.ModeLearn {
-		t.Fatalf("graduation must set the host to block and keep learning for new hosts: %+v", c)
+	if c.Hosts["shop.example"].Mode == config.ModeBlock || c.Mode != config.ModeLearn {
+		t.Fatalf("a ready host stays in learn until the operator switches it: %+v", c)
 	}
+	if r := callInspect(t, s, payload("GET", "/?q="+q("<script>alert(1)</script>"), "", withHost("shop.example", ""))); r.result.Action != "allow" {
+		t.Fatalf("a ready host must still not block: %+v", r)
+	}
+	// The operator switches it: that is the only way a host reaches block.
+	setMode(t, s, config.ModeLearn, func(c *config.Config) { c.Hosts["shop.example"] = config.HostOverride{Mode: config.ModeBlock} })
 	if r := callInspect(t, s, payload("GET", "/?q="+q("<script>alert(1)</script>"), "", withHost("shop.example", ""))); r.result.Action != "deny" {
-		t.Fatalf("graduated host must block: %+v", r)
+		t.Fatalf("host switched by the operator must block: %+v", r)
 	}
 	// A new host learns on its own clock.
 	callInspect(t, s, payload("GET", "/", "", withHost("new.example", "")))
 	if st := status(t, s, "new.example"); st.Learning == nil || st.Learning.State != "learning" || st.Learning.Day != 1 {
 		t.Fatalf("new host must start its own period: %+v", st.Learning)
 	}
-	list, err := s.Changes(5)
-	if err != nil || len(list) < 2 || !strings.Contains(list[0].Note, "Learning finished for shop.example") {
-		t.Fatalf("graduation must be in the change history with a note: %+v %v", list, err)
+	list, err := s.Changes(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range list {
+		if strings.Contains(c.Note, "Learning finished") {
+			t.Fatalf("no revision may be written by learning: %+v", c)
+		}
 	}
 }
 
@@ -169,13 +194,13 @@ func TestOpenFindingWithLoginHoldsHostUntilResolved(t *testing.T) {
 		t.Fatalf("PATCH suggestion must appear after %d hits: %+v", SuggestMethodAfter, st.Suggest)
 	}
 	ck.Add(8 * 24 * time.Hour)
-	if done := s.LearningTick(); len(done) != 0 {
+	if done := readyHosts(s); len(done) != 0 {
 		t.Fatalf("open finding must hold the host: %v", done)
 	}
 	if st := status(t, s, "mm.example"); st.Learning.State != "held" {
 		t.Fatalf("state must be held: %+v", st.Learning)
 	}
-	// Allowing the method resolves the finding; the host then switches.
+	// Allowing the method resolves the finding; the host is then ready.
 	if _, err := s.Apply(func(c *config.Config) error {
 		c.Hosts["mm.example"] = config.HostOverride{Mode: config.ModeInherit, Methods: []string{"PATCH"}}
 		return nil
@@ -186,11 +211,12 @@ func TestOpenFindingWithLoginHoldsHostUntilResolved(t *testing.T) {
 	if st.Open != 0 || st.Findings[0].Status != "resolved" || len(st.Suggest) != 0 || st.Learning.State != "ready" {
 		t.Fatalf("allowed method must resolve the finding: %+v %+v", st.Findings, st.Learning)
 	}
-	if done := s.LearningTick(); len(done) != 1 {
-		t.Fatalf("resolved host must switch: %v", done)
+	if done := readyHosts(s); len(done) != 1 {
+		t.Fatalf("resolved host must be ready: %v", done)
 	}
-	if c := s.Current(); c.Hosts["mm.example"].Mode != config.ModeBlock || len(c.Hosts["mm.example"].Methods) != 1 {
-		t.Fatalf("graduation must keep the host's methods: %+v", c.Hosts["mm.example"])
+	s.maintenanceOnce()
+	if c := s.Current(); c.Hosts["mm.example"].Mode == config.ModeBlock || len(c.Hosts["mm.example"].Methods) != 1 {
+		t.Fatalf("a ready host is not switched and keeps its methods: %+v", c.Hosts["mm.example"])
 	}
 }
 
@@ -202,8 +228,8 @@ func TestDismissedFindingNoLongerHolds(t *testing.T) {
 		t.Fatalf("attack with login must be open: %+v", st.Findings)
 	}
 	ck.Add(25 * time.Hour)
-	if s.LearningTick() != nil {
-		t.Fatal("held host switched")
+	if readyHosts(s) != nil {
+		t.Fatal("held host is ready")
 	}
 	if err := s.DismissFinding("app.example", st.Findings[0].Key, true); err != nil {
 		t.Fatal(err)
@@ -214,8 +240,8 @@ func TestDismissedFindingNoLongerHolds(t *testing.T) {
 	if st := status(t, s, "app.example"); st.Open != 0 || st.Findings[0].Status != "dismissed" {
 		t.Fatalf("dismissed finding: %+v", st.Findings)
 	}
-	if done := s.LearningTick(); len(done) != 1 {
-		t.Fatalf("host must switch after dismissal: %v", done)
+	if done := readyHosts(s); len(done) != 1 {
+		t.Fatalf("host must be ready after dismissal: %v", done)
 	}
 	// Restart learning puts it back with a fresh period and no findings.
 	if _, err := s.RestartLearning("app.example"); err != nil {
@@ -345,15 +371,15 @@ func TestRestartNeedsActivationAndStartsAFreshPeriodAtOnce(t *testing.T) {
 	s, ck := learningService(t, 1)
 	callInspect(t, s, payload("GET", "/", "", withHost("shop.example", "")))
 	ck.Add(25 * time.Hour)
-	if done := s.LearningTick(); len(done) != 1 {
-		t.Fatalf("precondition: host must graduate: %v", done)
+	if done := readyHosts(s); len(done) != 1 {
+		t.Fatalf("precondition: host must be ready: %v", done)
 	}
 	ck.Add(48 * time.Hour)
 	if _, err := s.RestartLearning("shop.example"); err != nil {
 		t.Fatal(err)
 	}
-	if done := s.LearningTick(); len(done) != 0 {
-		t.Fatalf("restarted host must not graduate on its old period: %v", done)
+	if done := readyHosts(s); len(done) != 0 {
+		t.Fatalf("restarted host must not be ready on its old period: %v", done)
 	}
 }
 
@@ -388,8 +414,8 @@ func TestGroupedFindingNeedsCoveringException(t *testing.T) {
 		t.Fatalf("prefix exception must resolve the pattern: %+v", st.Findings)
 	}
 	ck.Add(25 * time.Hour)
-	if done := s.LearningTick(); len(done) != 1 {
-		t.Fatalf("resolved host must graduate: %v", done)
+	if done := readyHosts(s); len(done) != 1 {
+		t.Fatalf("resolved host must be ready: %v", done)
 	}
 }
 
@@ -416,17 +442,6 @@ func TestLoginJudgedOnAllHeaderNames(t *testing.T) {
 	callInspect(t, s, p)
 	if st := status(t, s, "app.example"); st.Open != 1 {
 		t.Fatalf("cookie beyond the 64 stored header names must still count as login: %+v", st.Findings)
-	}
-}
-
-func TestGraduationRefusesAHostThatIsGone(t *testing.T) {
-	s, _ := learningService(t, 7)
-	rev := s.Current().Revision
-	if err := s.graduate("ghost.example", &LearnState{Days: 7}); err == nil {
-		t.Fatal("graduated a host that has no record, route or override")
-	}
-	if c := s.Current(); c.Revision != rev || len(c.Hosts) != 0 {
-		t.Fatalf("refused graduation changed the configuration: %+v", c.Hosts)
 	}
 }
 
@@ -523,15 +538,17 @@ func TestEnteringLearningKeepsReportFindings(t *testing.T) {
 	}
 	// After the new period the kept finding holds the host until resolved.
 	ck.Add(8 * 24 * time.Hour)
-	if done := s.LearningTick(); len(done) != 0 {
-		t.Fatalf("graduated with an open report finding: %v", done)
+	if done := readyHosts(s); len(done) != 0 {
+		t.Fatalf("ready with an open report finding: %v", done)
 	}
 	if err := s.DismissFinding("app.example", st.Findings[0].Key, true); err != nil {
 		t.Fatal(err)
 	}
-	if done := s.LearningTick(); len(done) != 1 || done[0] != "app.example" {
-		t.Fatalf("resolved host must graduate: %v", done)
+	if done := readyHosts(s); len(done) != 1 || done[0] != "app.example" {
+		t.Fatalf("resolved host must be ready: %v", done)
 	}
+	// The operator blocks the host, then puts it back to learning.
+	setMode(t, s, config.ModeLearn, func(c *config.Config) { c.Hosts["app.example"] = config.HostOverride{Mode: config.ModeBlock} })
 	setMode(t, s, config.ModeLearn, func(c *config.Config) { delete(c.Hosts, "app.example") })
 	if st := status(t, s, "app.example"); st.Learning == nil || st.Learning.State != "waiting" {
 		t.Fatalf("back to learning must start a new period: %+v", st.Learning)

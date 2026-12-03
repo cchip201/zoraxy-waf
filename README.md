@@ -8,7 +8,7 @@ Every request is inspected before Zoraxy routes it; attacks get a 403, clean tra
 
 ## What you get
 
-- **Learns first, then blocks on its own.** After installing, the WAF can only be switched on with a learning period (7 days by default, adjustable) or, at your own risk, with blocking right away. Each host learns from its first request and switches to blocking when its period is over and no finding points at your real users. Hosts you add later learn first, too. Findings recorded in report mode carry over when you switch to learning; the period itself starts again.
+- **Nothing blocks until you say so.** After installing, the WAF is switched on in one of three ways: report only (records every attack the rules flag, never blocks), a learning period (7 days by default, adjustable; also records, never blocks, and shows which hosts are ready), or, at your own risk, blocking right away. A host that finished learning only shows as *ready*; you switch it to block yourself (cmc1: learning no longer switches hosts to block on its own). Hosts you add later learn first, too. Findings recorded in report mode carry over when you switch to learning; the period itself starts again.
 - **Your hosts, straight from Zoraxy.** The host list is read from Zoraxy's HTTP proxy rules (read-only plugin API), including aliases, and shows which routes are inspected and which are not.
 - **Methods per host.** Websites keep the OWASP default (GET, HEAD, POST, OPTIONS). Web apps with an API get PUT, PATCH and DELETE on their host only, suggested by the plugin after it saw them a few times. Never globally.
 - **Scoped exceptions.** A false positive becomes an exception for exactly that rule, host and path, with an expiry – one click from the event.
@@ -37,9 +37,16 @@ Until both are merged, build Zoraxy from the branch [`pr/sniff-body`](https://gi
 1. Download `zoraxy-waf-plugin` from the releases page (or build it, see below).
 2. Put it into `<zoraxy>/plugins/zoraxy-waf/zoraxy-waf-plugin` and make it executable.
 3. Enable **Zoraxy WAF** in Plugin Manager and open it from the sidebar.
-4. Start the learning period on the overview. Resolve open findings on the *Learning* tab (allow a method, add an exception, or mark it as an attack); each host then blocks on its own.
+4. Activate on the overview: *Report only* (recommended for a public proxy) or *Start learning*. Resolve open findings on the *Learning* tab (allow a method, add an exception, or mark it as an attack); switch a host to block yourself when it shows as ready. To start in report only without the dialog, write `<plugin dir>/data/config.json` (mode 0600) as `{"mode":"report","learning":{"days":7,"activated_at":"2026-12-02T00:00:00Z"}}` before the first start.
 
 Everything is configured in the plugin UI (authenticated Zoraxy session, CSRF-checked). State lives in `<plugin dir>/data/`: config, change history, 30-day counters and redacted events (no bodies, passwords or cookie values).
+
+## Changes in the cchip201 fork (cmc1)
+
+- Coraza v3.8.1 (six advisories of v3.8.0) and the v3.8.x rules 200004, 200005, 200009 that the embedded `coraza.conf-recommended` lacks.
+- A request takes an inspection slot before its body is read and decoded; the wait queue is bounded; the body timeout is one budget; a soft memory limit keeps the plugin inside its container.
+- Report only can be chosen at activation; learning never switches a host to block.
+- Alert sink tokens and webhook URLs are redacted in the change history and the UI; the Zoraxy API key is only sent to loopback addresses.
 
 ## Build
 
@@ -66,7 +73,7 @@ To add a profile, open a pull request with `profiles/<service>.json`, generic de
 
 ## Good to know
 
-- Failure policy defaults to fail-open; choose fail-closed per host where traffic must be rejected when inspection fails. The core keeps the last approved policy across plugin crashes and restarts.
+- Failure policy defaults to fail-open; choose fail-closed per host where traffic must be rejected when inspection fails. Zoraxy disables a plugin whose process exits and does not restart it, so a crash fails open until the plugin is enabled again; a fail-closed policy does not survive it.
 - Body inspection is bounded (prefix size and timeout are settings). Longer bodies are inspected up to the limit and let through with partial coverage; rejecting them instead is a setting. Zoraxy reads the prefix size when it starts: after raising it, restart Zoraxy (the overview reminds you).
 - A finding is *open* when the requests the rules would block carried a login (cookie, Authorization or a token header) – most likely from one of your users. Findings without a login are treated as scanners and do not hold a host back. Only header names are used for this, never values.
 - Learning, methods and findings work per hostname, the identity Zoraxy's dynamic capture hands to plugins (it sends no route ID). An alias learns on its own.

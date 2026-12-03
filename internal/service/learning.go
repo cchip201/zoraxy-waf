@@ -16,7 +16,7 @@ import (
 
 // ErrActivationRequired rejects a plain save that would switch on a fresh
 // installation: that has to go through Activate (learning or block now).
-var ErrActivationRequired = errors.New("activate the WAF first: start the learning period or choose block now at your own risk")
+var ErrActivationRequired = errors.New("activate the WAF first: report only, start the learning period, or choose block now at your own risk")
 
 // ErrAlreadyActive rejects a second activation.
 var ErrAlreadyActive = errors.New("the WAF is already activated; change the mode in Settings")
@@ -90,8 +90,9 @@ func (s *Service) routeSnapshot(maxAge time.Duration) ([]zoraxy.Route, RouteInfo
 	return append([]zoraxy.Route(nil), s.routes.list...), info
 }
 
-// maintenanceLoop refreshes routes, ends learning periods and saves the
-// learning record once a minute until Close.
+// maintenanceLoop refreshes routes and saves the learning record once a
+// minute until Close. It never changes a host's mode: a host whose learning
+// period is over only shows as ready, the operator decides to block.
 func (s *Service) maintenanceLoop() {
 	every := s.opts.MaintenanceEvery
 	if every == 0 {
@@ -101,21 +102,22 @@ func (s *Service) maintenanceLoop() {
 	defer first.Stop()
 	t := time.NewTicker(every)
 	defer t.Stop()
-	run := func() {
-		s.RefreshRoutes(context.Background())
-		s.LearningTick()
-		s.learn.Flush()
-	}
 	for {
 		select {
 		case <-s.histDone:
 			return
 		case <-first.C:
-			run()
+			s.maintenanceOnce()
 		case <-t.C:
-			run()
+			s.maintenanceOnce()
 		}
 	}
+}
+
+// maintenanceOnce is one pass of the maintenance loop.
+func (s *Service) maintenanceOnce() {
+	s.RefreshRoutes(context.Background())
+	s.learn.Flush()
 }
 
 // Learning exposes the learning record (tests, UI).
@@ -159,24 +161,28 @@ func (s *Service) resetLearning(before, after config.Config, r learnReset) (undo
 	return undo, nil
 }
 
-// Activate switches a fresh installation on: mode learn with a learning
-// period of days, or mode block right away when the operator accepts the
-// risk of false positives.
+// Activate switches a fresh installation on: mode report (records, never
+// blocks), mode learn with a learning period of days (records, never blocks),
+// or mode block right away when the operator accepts the risk of false
+// positives. Only the operator moves a host to block, from the host list or
+// the settings; nothing in the plugin does it on its own.
 func (s *Service) Activate(mode string, days int, acceptRisk bool) (config.Config, error) {
 	var note string
 	switch mode {
+	case config.ModeReport:
+		note = "Activated: report only. Attacks are recorded, nothing is blocked."
 	case config.ModeLearn:
 		if days < 1 || days > config.MaxLearningDays {
 			return config.Config{}, fmt.Errorf("learning period must be 1-%d days", config.MaxLearningDays)
 		}
-		note = fmt.Sprintf("Activated: learning, %d days per host.", days)
+		note = fmt.Sprintf("Activated: learning, %d days per host. Attacks are recorded, nothing is blocked.", days)
 	case config.ModeBlock:
 		if !acceptRisk {
 			return config.Config{}, errors.New("blocking right away needs the explicit risk confirmation")
 		}
 		note = "Activated in block mode right away, without learning (risk accepted by the operator)."
 	default:
-		return config.Config{}, errors.New("activation mode must be learn or block")
+		return config.Config{}, errors.New("activation mode must be report, learn or block")
 	}
 	return s.apply(note, learnReset{all: true}, func(c *config.Config) error {
 		if !c.SetupRequired() {
@@ -243,7 +249,9 @@ type MethodSuggestion struct {
 // LearnState is where a learning host stands.
 type LearnState struct {
 	// State: waiting (no request yet), learning (period running), held
-	// (period over, open findings left), ready (blocks at the next check).
+	// (period over, open findings left), ready (period over, nothing open:
+	// ready for the operator to switch the host to block; nothing does it
+	// automatically).
 	State    string    `json:"state"`
 	Since    time.Time `json:"since,omitzero"`
 	Until    time.Time `json:"until,omitzero"`
@@ -507,50 +515,4 @@ func SummarizeLearning(rows []HostStatus) LearningSummary {
 		}
 	}
 	return s
-}
-
-// LearningTick switches every host whose learning period is over and that
-// has no open finding to block, one audited revision per host. It returns
-// the hosts switched.
-func (s *Service) LearningTick() []string {
-	rows, _ := s.HostStatuses(0)
-	var done []string
-	for _, r := range rows {
-		if r.Learning == nil || r.Learning.State != "ready" || !config.ValidKey(r.Host) || r.Host == "/" {
-			continue
-		}
-		if s.graduate(r.Host, r.Learning) == nil {
-			done = append(done, r.Host)
-		}
-	}
-	return done
-}
-
-// graduate switches one ready host to block. It decides again under
-// applyMu and refuses a host that is gone or no longer ready.
-func (s *Service) graduate(host string, ls *LearnState) error {
-	{
-		note := fmt.Sprintf("Learning finished for %s after %d days: %d requests checked, no open finding. The host now blocks attacks.", host, ls.Days, ls.Requests)
-		_, err := s.ApplyNote(note, func(c *config.Config) error {
-			// Decide again under applyMu with the current configuration and
-			// record: a restart, a new finding, a removed exception or a longer
-			// period since the first look must stop the switch.
-			now := s.opts.Now()
-			routes, info := s.routeSnapshot(0)
-			ready := false
-			for _, cur := range hostStatuses(*c, routes, info, s.learn.Snapshot(), now) {
-				if cur.Host == host {
-					ready = cur.Learning != nil && cur.Learning.State == "ready"
-				}
-			}
-			if !ready {
-				return errors.New("host no longer ready")
-			}
-			h := c.Hosts[host]
-			h.Mode = config.ModeBlock
-			c.Hosts[host] = h
-			return nil
-		})
-		return err
-	}
 }
