@@ -112,7 +112,7 @@ func run(args []string, out io.Writer) error {
 		return fmt.Errorf("start WAF: %w", err)
 	}
 	defer s.Close()
-	if c := zoraxy.New(cfg.ZoraxyPort, cfg.APIKey, pluginID); c != nil {
+	if c := zoraxy.NewAt(cfg.ZoraxyPort, cfg.APIKey, pluginID, os.Getenv("ZORAXY_WAF_ZORAXY_ADDR")); c != nil {
 		s.SetRouteSource(c)
 	} else {
 		fmt.Fprintln(out, "Zoraxy gave no plugin API key; the host list shows hosts from traffic and overrides only")

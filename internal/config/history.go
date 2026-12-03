@@ -5,18 +5,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+
+	"zoraxy-waf-plugin/internal/alerts"
 )
 
 // Change history: every saved revision is appended to history.jsonl with a
 // human-readable list of what changed and the full snapshot, so an admin can
 // see who-changed-what (by time) and roll back to any earlier revision.
 // The file lives next to config.json with the same permissions; secrets are
-// only ever described ("changed"), never printed in the change list.
+// only ever described ("changed"), never printed in the change list. The
+// snapshots in the file do hold them (a restore needs them) and never leave it.
 
 const (
 	historyFile = "history.jsonl"
@@ -49,6 +53,57 @@ type PublicHistoryEntry struct {
 
 var secretFields = map[string]bool{"crowdsec.api_key": true}
 
+// sinksField holds the alert receivers: a webhook URL of Mattermost, Slack and
+// similar carries its secret in the path, and a json sink has a bearer token.
+const sinksField = "alerts.sinks"
+
+// redactSink describes one alert receiver without its secrets: the address up
+// to the host (a path or query may be the secret) and whether a token is set.
+func redactSink(k alerts.Sink) string {
+	token := "none"
+	if k.Token != "" {
+		token = "set"
+	}
+	return fmt.Sprintf("%s: %s, %s, %s, token %s", k.ID, k.Name, k.Format, redactURL(k.URL), token)
+}
+
+func redactURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "(address hidden)"
+	}
+	out := u.Scheme + "://" + u.Host
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.User != nil {
+		out += "/…"
+	}
+	return out
+}
+
+func redactSinks(list []alerts.Sink) string {
+	if len(list) == 0 {
+		return "[]"
+	}
+	parts := make([]string, len(list))
+	for i, k := range list {
+		parts[i] = redactSink(k)
+	}
+	return strings.Join(parts, "; ")
+}
+
+// redactStoredSinks cleans a sinks value as flatten wrote it (the entries as
+// JSON, joined by ", ") when an older build stored it verbatim in a change
+// list. Anything it cannot read is hidden whole.
+func redactStoredSinks(v string) string {
+	if !strings.HasPrefix(v, "{") { // empty, "[]", or already in the redacted form
+		return v
+	}
+	var list []alerts.Sink
+	if err := json.Unmarshal([]byte("["+v+"]"), &list); err != nil {
+		return "(hidden)"
+	}
+	return redactSinks(list)
+}
+
 // Diff lists the fields that differ between two configurations as flat
 // dotted paths ("hosts.shop.example.mode"), with values rendered as short
 // strings. Secret fields are reported without values.
@@ -67,9 +122,15 @@ func Diff(old, new Config) []Change {
 			continue
 		}
 		c := Change{Field: k}
-		if secretFields[k] {
+		switch {
+		case secretFields[k]:
 			c.From, c.To = "", "changed"
-		} else {
+		case k == sinksField:
+			c.From, c.To = redactSinks(old.Alerts.Sinks), redactSinks(new.Alerts.Sinks)
+			if c.From == c.To {
+				c.To += " (token or address changed)"
+			}
+		default:
 			c.From, c.To = a[k], b[k]
 		}
 		out = append(out, c)
@@ -207,9 +268,26 @@ func History(dir string, limit int) ([]PublicHistoryEntry, error) {
 	out := make([]PublicHistoryEntry, 0, len(entries))
 	for i := len(entries) - 1; i >= 0 && (limit <= 0 || len(out) < limit); i-- {
 		e := entries[i]
-		out = append(out, PublicHistoryEntry{Time: e.Time, Revision: e.Revision, Changes: e.Changes, Note: e.Note})
+		out = append(out, PublicHistoryEntry{Time: e.Time, Revision: e.Revision, Changes: publicChanges(e.Changes), Note: e.Note})
 	}
 	return out, nil
+}
+
+// publicChanges is the change list as the UI may see it. Entries written by
+// older builds hold sink tokens and webhook paths verbatim, so the values of
+// secret fields are cleaned again on the way out.
+func publicChanges(in []Change) []Change {
+	out := make([]Change, len(in))
+	for i, c := range in {
+		switch {
+		case secretFields[c.Field]:
+			c.From, c.To = "", "changed"
+		case c.Field == sinksField || strings.HasPrefix(c.Field, sinksField+"."):
+			c.From, c.To = redactStoredSinks(c.From), redactStoredSinks(c.To)
+		}
+		out[i] = c
+	}
+	return out
 }
 
 // Snapshot returns the configuration as it was saved at the given revision.

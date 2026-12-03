@@ -290,7 +290,7 @@ async function refreshChanges() {
  const rows = list.map(e => {
   const changes = document.createElement('ul'); changes.className = 'changes';
   if (e.note) changes.append(el('li', e.note, 'note'));
-  for (const c of e.changes || []) { const t = describe(c); if (!t || [...changes.children].some(li => li.textContent === t)) continue; const li = el('li', t); li.title = `${c.field}: ${c.from || 'not set'} → ${c.to || 'not set'}`; changes.append(li); }
+  for (const c of e.changes || []) { const t = describe(c); if (!t || [...changes.children].some(li => li.textContent === t)) continue; const li = el('li', t); li.title = c.field.startsWith('alerts.sinks') || c.field.endsWith('api_key') ? c.field : `${c.field}: ${c.from || 'not set'} → ${c.to || 'not set'}`; changes.append(li); }
   if (!changes.children.length) changes.append(el('li', 'no visible change', 'muted'));
   const act = e.revision === config.revision ? 'current' : button('Restore', async () => {
    // Restoring undoes every revision after this one: list those changes.

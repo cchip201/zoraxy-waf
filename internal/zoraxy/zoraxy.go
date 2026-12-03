@@ -52,33 +52,39 @@ type Client struct {
 
 // New returns a client for the Zoraxy web UI port handed over at plugin
 // start, or nil when Zoraxy gave no API key (older Zoraxy, no permission).
-// Zoraxy passes only the port, and its web UI may listen on one LAN address
-// instead of loopback (-port=10.0.0.5:8000), so the client tries loopback
-// first and then the addresses of this machine. Traffic never leaves it.
-func New(port int, apiKey, pluginID string) *Client {
+//
+// The API key is a bearer token sent over plain HTTP, so it goes to loopback
+// only (127.0.0.1, then ::1). The plugin never tries the addresses of this
+// machine: an unrelated process listening on that port of another address would
+// receive the key. A Zoraxy whose web UI listens on one LAN address instead of
+// loopback (-port=10.0.0.5:8000) is reached only when the operator names that
+// address (see NewAt).
+func New(port int, apiKey, pluginID string) *Client { return NewAt(port, apiKey, pluginID, "") }
+
+// NewAt is New plus one address the operator names ("10.0.0.5:8000" or
+// "zoraxy.lan:8000", from ZORAXY_WAF_ZORAXY_ADDR). That address is tried after
+// loopback and gets the key; nothing else off this machine does. An address that
+// is not host:port is ignored.
+func NewAt(port int, apiKey, pluginID, extra string) *Client {
 	if port <= 0 || apiKey == "" {
 		return nil
 	}
-	p := strconv.Itoa(port)
-	cands := []string{"http://127.0.0.1:" + p, "http://[::1]:" + p}
-	if addrs, err := net.InterfaceAddrs(); err == nil {
-		var v4, v6 []string
-		for _, a := range addrs {
-			ipn, ok := a.(*net.IPNet)
-			if !ok || ipn.IP.IsLoopback() || ipn.IP.IsLinkLocalUnicast() {
-				continue
-			}
-			if ipn.IP.To4() != nil {
-				v4 = append(v4, "http://"+net.JoinHostPort(ipn.IP.String(), p))
-			} else {
-				v6 = append(v6, "http://"+net.JoinHostPort(ipn.IP.String(), p))
-			}
-		}
-		cands = append(append(cands, v4...), v6...)
-	}
+	cands := candidates(port, extra)
 	dial := &net.Dialer{Timeout: time.Second}
 	return &Client{BaseURL: cands[0], Candidates: cands, APIKey: apiKey, PluginID: pluginID,
 		HTTP: &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DialContext: dial.DialContext, MaxIdleConns: 2, IdleConnTimeout: time.Minute}}}
+}
+
+// candidates lists the base URLs that may receive the API key, in order.
+func candidates(port int, extra string) []string {
+	p := strconv.Itoa(port)
+	cands := []string{"http://127.0.0.1:" + p, "http://[::1]:" + p}
+	if host, eport, err := net.SplitHostPort(strings.TrimSpace(extra)); err == nil && host != "" {
+		if n, err := strconv.Atoi(eport); err == nil && n > 0 && n < 65536 && !strings.ContainsAny(host, "/@? #") {
+			cands = append(cands, "http://"+net.JoinHostPort(host, eport))
+		}
+	}
+	return cands
 }
 
 func (c *Client) get(ctx context.Context, path string, out any) error {
@@ -108,7 +114,7 @@ func (c *Client) get(ctx context.Context, path string, out any) error {
 		}
 	}
 	if errors.Is(lastErr, errUnreachable) {
-		return fmt.Errorf("Zoraxy API not reachable on port %s of this machine", portOf(order[0]))
+		return fmt.Errorf("Zoraxy API not reachable on loopback port %s (a Zoraxy web UI on a LAN address needs ZORAXY_WAF_ZORAXY_ADDR)", portOf(order[0]))
 	}
 	return lastErr
 }

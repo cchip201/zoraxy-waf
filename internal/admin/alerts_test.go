@@ -71,3 +71,39 @@ func TestAlertSinksTokenHandlingAndTestButton(t *testing.T) {
 	}
 	_ = config.Default()
 }
+
+// The change list the UI shows must not carry the receivers' secrets (a json
+// sink's bearer token, the secret path of a Mattermost or Slack hook): the
+// list is rendered into the page and its tooltips.
+func TestChangesEndpointNeverReturnsSinkSecrets(t *testing.T) {
+	s, h := setup(t)
+	c := s.Current()
+	c.Alerts.Enabled = true
+	c.Alerts.Sinks = []alerts.Sink{
+		{ID: "mm", Name: "Mattermost", Format: "text", URL: "https://chat.example.com/hooks/HOOKPATHSECRET"},
+		{ID: "api", Name: "Monitoring", Format: "json", URL: "https://mon.example.com/in", Token: "BEARERSECRET"},
+	}
+	body, _ := json.Marshal(c)
+	if w := call(h, "PUT", "/ui/api/config", string(body), "tok", "tok"); w.Code != 200 {
+		t.Fatalf("save: %d %s", w.Code, w.Body.String())
+	}
+	// A second save that changes only the token.
+	c = s.Current()
+	c.Alerts.Sinks[1].Token = "BEARERSECRET2"
+	body, _ = json.Marshal(c)
+	if w := call(h, "PUT", "/ui/api/config", string(body), "tok", "tok"); w.Code != 200 {
+		t.Fatalf("second save: %d %s", w.Code, w.Body.String())
+	}
+	w := call(h, "GET", "/ui/api/changes", "", "tok", "")
+	if w.Code != 200 {
+		t.Fatalf("changes: %d", w.Code)
+	}
+	for _, secret := range []string{"BEARERSECRET", "HOOKPATHSECRET"} {
+		if strings.Contains(w.Body.String(), secret) {
+			t.Fatalf("/ui/api/changes returned %s: %s", secret, w.Body.String())
+		}
+	}
+	if !strings.Contains(w.Body.String(), "alerts.sinks") {
+		t.Fatalf("the receiver change must still be listed: %s", w.Body.String())
+	}
+}
