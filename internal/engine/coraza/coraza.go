@@ -43,9 +43,21 @@ type Engine struct {
 	version   string
 }
 
+// coraza.conf-recommended is the copy embedded in coraza-coreruleset, which
+// trails Coraza itself: it has none of the v3.8.x rules below. Since v3.8.0
+// arguments beyond SecArgumentsLimit are dropped from the tail and only
+// ARGUMENTS_LIMIT_REACHED is set, so without a rule on that flag the dropped
+// arguments are never inspected (v3.8.1 release notes). These are the rules of
+// Coraza's own v3.8.1 coraza.conf-recommended.
+const argumentsLimitRules = `SecArgumentsLimit 1000
+SecRule URI_PARSE_ERROR "@eq 1" "id:'200009',phase:1,t:none,log,deny,status:400,msg:'URI failed to parse.'"
+SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" "id:'200004',phase:1,t:none,log,deny,status:400,msg:'Argument limit reached; request rejected (GET/PATH args)'"
+SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" "id:'200005',phase:2,t:none,log,deny,status:400,msg:'Argument limit reached; request rejected (POST args)'"
+`
+
 func directives(pl, threshold int) string {
 	return fmt.Sprintf(`Include @coraza.conf-recommended
-SecRuleEngine On
+`+argumentsLimitRules+`SecRuleEngine On
 SecRequestBodyAccess On
 SecRequestBodyLimit %[3]d
 SecRequestBodyInMemoryLimit %[3]d
