@@ -30,7 +30,7 @@ The plugin uses Zoraxy's dynamic capture sniffer with two small additions that a
 - a sniffer can deny a request, logged with a short reason – [tobychui/zoraxy#1353](https://github.com/tobychui/zoraxy/pull/1353)
 - a sniffer can ask for a bounded body prefix in its introspect (`dynamic_capture_sniff_body_kb`) – proposed in [discussion #1350](https://github.com/tobychui/zoraxy/discussions/1350)
 
-Until both are merged, run Zoraxy from a build that has them: the branch [`pr/sniff-body`](https://github.com/BerziOnline/zoraxy/tree/pr/sniff-body), or the cchip201 fork release `v3.3.5-cmc3` (the same hook on top of Zoraxy 3.3.5, with a read deadline and a size cap on the body prefix, a cap on sniff calls in flight, a sniff client bound to the request context, and the deny (286) off unless Zoraxy starts with `-plugin_deny`). Without the body prefix the plugin inspects headers only and says so on its overview.
+Until both are merged, run Zoraxy from a build that has them: the branch [`pr/sniff-body`](https://github.com/BerziOnline/zoraxy/tree/pr/sniff-body), or the cchip201 fork release `v3.3.5-cmc4` (the same hook on top of Zoraxy 3.3.5, with a size cap on the body prefix, a wait of at most 10 s for it that never fails a slow upload, a cap on sniff calls in flight, a sniff client bound to the request context, and the deny (286) off unless Zoraxy starts with `-plugin_deny`; `v3.3.5-cmc3` answers an upload that is slower than 10 s with 408). Without the body prefix the plugin inspects headers only and says so on its overview.
 
 ## Install
 
@@ -40,6 +40,10 @@ Until both are merged, run Zoraxy from a build that has them: the branch [`pr/sn
 4. Activate on the overview: *Report only* (recommended for a public proxy) or *Start learning*. Resolve open findings on the *Learning* tab (allow a method, add an exception, or mark it as an attack); switch a host to block yourself when it shows as ready. To start in report only without the dialog, write `<plugin dir>/data/config.json` (mode 0600) as `{"mode":"report","learning":{"days":7,"activated_at":"2026-12-02T00:00:00Z"}}` before the first start.
 
 Everything is configured in the plugin UI (authenticated Zoraxy session, CSRF-checked). State lives in `<plugin dir>/data/`: config, change history, 30-day counters and redacted events (no bodies, passwords or cookie values).
+
+## Changes in the cchip201 fork (cmc2)
+
+- A slow upload is never failed for the body inspection. With Zoraxy `v3.3.5-cmc4` a prefix that is late (a slow or paused client) reaches the plugin as what had arrived, marked `body_partial`; the upload goes on to the upstream either way. The plugin inspects what it got (coverage *partial*), never counts it as an oversize body (no 413 with `reject_oversize`, not in the "body too large" count) and does not read it as the size Zoraxy cuts bodies at (no "Zoraxy sends only N KiB" note).
 
 ## Changes in the cchip201 fork (cmc1)
 
@@ -74,7 +78,7 @@ To add a profile, open a pull request with `profiles/<service>.json`, generic de
 ## Good to know
 
 - Failure policy defaults to fail-open; choose fail-closed per host where traffic must be rejected when inspection fails. Zoraxy disables a plugin whose process exits and does not restart it, so a crash fails open until the plugin is enabled again; a fail-closed policy does not survive it.
-- Body inspection is bounded (prefix size and timeout are settings). Longer bodies are inspected up to the limit and let through with partial coverage; rejecting them instead is a setting. Zoraxy reads the prefix size when it starts: after raising it, restart Zoraxy (the overview reminds you).
+- Body inspection is bounded (prefix size and timeout are settings). Longer bodies are inspected up to the limit and let through with partial coverage; rejecting them instead is a setting. A body that is late (slow client) is not a long body: it is inspected as far as it arrived and always let through. Zoraxy reads the prefix size when it starts: after raising it, restart Zoraxy (the overview reminds you).
 - A finding is *open* when the requests the rules would block carried a login (cookie, Authorization or a token header) – most likely from one of your users. Findings without a login are treated as scanners and do not hold a host back. Only header names are used for this, never values.
 - Learning, methods and findings work per hostname, the identity Zoraxy's dynamic capture hands to plugins (it sends no route ID). An alias learns on its own.
 - The host list needs the plugin's read-only API permission; Zoraxy hands over only its port, and the API key is a bearer token over plain HTTP, so the plugin sends it to loopback only. For a web UI bound to one LAN address, start the plugin with `ZORAXY_WAF_ZORAXY_ADDR=<address>:<port>` (the key then goes to that address too). Zoraxy reads plugin permissions only when it starts, so restart Zoraxy once after installing or updating the plugin; until then the list shows hosts from traffic.

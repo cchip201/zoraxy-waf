@@ -19,6 +19,10 @@ type Request struct {
 	Header        map[string][]string
 	Body          []byte
 	BodyTruncated bool
+	// BodyPartial: the client had not delivered the whole prefix when Zoraxy
+	// stopped waiting (a slow upload). Body is what arrived; the engine treats
+	// it like a cut body, the service never counts it as oversize.
+	BodyPartial bool
 }
 
 // Exclusion removes one rule, or one rule for one argument, from a single

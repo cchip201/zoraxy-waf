@@ -604,7 +604,8 @@ func (s *Service) noteBody(p wire.InspectPayload, wantKB int) (missing bool) {
 	if noted := s.zoraxyBodyKB.Load(); noted > 0 && int64(len(p.Body)) > noted*1024 {
 		s.zoraxyBodyKB.Store(0)
 	}
-	if p.BodyTruncated && len(p.Body) < wantKB*1024 {
+	// A late prefix (BodyPartial) is a slow client, not the size Zoraxy cuts at.
+	if p.BodyTruncated && !p.BodyPartial && len(p.Body) < wantKB*1024 {
 		s.zoraxyBodyKB.Store(int64(len(p.Body)+1023) / 1024) // rounded up: never 0 for a short cut
 	}
 	return false
@@ -710,10 +711,11 @@ func (s *Service) evaluate(ctx context.Context, snap *snapshot, effective config
 		return wire.InspectResult{}, errSaturated
 	}
 	start := time.Now()
-	req := &engine.Request{ID: events.NewID(), Method: p.Method, RawURI: p.RequestURI, Proto: p.Proto, Host: p.Host, RouteID: p.RouteID, ClientIP: p.ClientIP, Header: p.Header, Body: p.Body, BodyTruncated: p.BodyTruncated}
+	req := &engine.Request{ID: events.NewID(), Method: p.Method, RawURI: p.RequestURI, Proto: p.Proto, Host: p.Host, RouteID: p.RouteID, ClientIP: p.ClientIP, Header: p.Header, Body: p.Body, BodyTruncated: p.BodyTruncated, BodyPartial: p.BodyPartial}
 	if len(req.Body) > effective.MaxBodyKB*1024 {
 		req.Body = req.Body[:effective.MaxBodyKB*1024]
 		req.BodyTruncated = true
+		req.BodyPartial = false // more than the host inspects did arrive: that is oversize
 	}
 	path, _, _ := strings.Cut(req.RawURI, "?")
 	opts := engine.Options{ParanoiaLevel: effective.ParanoiaLevel}
@@ -756,10 +758,12 @@ func (s *Service) evaluate(ctx context.Context, snap *snapshot, effective config
 			result.Reason = denyReason(d)
 		}
 		eventStatus = d.Status
-	} else if req.BodyTruncated {
+	} else if req.BodyTruncated && !req.BodyPartial {
 		// The inspected prefix is clean, the rest was not seen. Default is to
 		// let the request through with partial coverage (uploads are normal
 		// traffic); reject_oversize turns this into a 413 in block mode.
+		// A late prefix (BodyPartial, a slow client) is not oversize: it is
+		// let through with partial coverage whatever reject_oversize says.
 		action = events.ActionOversize
 		if effective.Mode == config.ModeBlock && effective.RejectOversize {
 			result.Action = "deny"

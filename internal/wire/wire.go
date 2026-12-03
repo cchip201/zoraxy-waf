@@ -93,9 +93,14 @@ type SniffRequest struct {
 // declared dynamic_capture_sniff_body_kb and the request has a body.
 type InspectPayload struct {
 	SniffRequest
-	BodyIncluded    bool   `json:"body_included,omitempty"`
-	Body            []byte `json:"body"`
-	BodyTruncated   bool   `json:"body_truncated"`
+	BodyIncluded  bool   `json:"body_included,omitempty"`
+	Body          []byte `json:"body"`
+	BodyTruncated bool   `json:"body_truncated"`
+	// BodyPartial is set by a Zoraxy that stopped waiting for a slow client:
+	// Body is what had arrived (BodyTruncated is set too) and the upload went on
+	// to the upstream. It is not an oversize body and says nothing about the
+	// size Zoraxy cuts bodies at.
+	BodyPartial     bool   `json:"body_partial,omitempty"`
 	ProtocolVersion int    `json:"protocol_version,omitempty"`
 	RouteID         string `json:"route_id,omitempty"`
 }
